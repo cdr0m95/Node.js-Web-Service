@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: icecast-cors-proxy
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      # แนะนำให้ตั้งสองตัวนี้ใน Render Dashboard (ไม่งั้นเป็น open proxy)
+      # ALLOWED_HOSTS   เช่น radio.example.com,.mysite.net
+      # ALLOWED_ORIGINS เช่น https://myradio.com
+      - key: ALLOWED_HOSTS
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

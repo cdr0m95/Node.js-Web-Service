@@ -1,0 +1,15 @@
+{
+  "name": "icecast-cors-proxy",
+  "version": "3.0.0",
+  "description": "CORS proxy with Icecast/Shoutcast support for Render Web Service",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0"
+  }
+}

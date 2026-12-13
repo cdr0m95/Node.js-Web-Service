@@ -4,6 +4,7 @@
 //   https://ชื่อบริการ.onrender.com/?url=http://radio.example.com:8000/live.mp3      ← สตรีม Icecast
 //   https://ชื่อบริการ.onrender.com/meta?url=http://radio.example.com:8000/live.mp3  ← ชื่อเพลง (ICY metadata) เป็น JSON
 //   https://ชื่อบริการ.onrender.com/?url=https://example.com/page                    ← proxy ทั่วไป
+//   https://ชื่อบริการ.onrender.com/check?url=http://host:8000/live                  ← วินิจฉัยว่าติดที่ DNS / TCP / HTTP
 //   https://ชื่อบริการ.onrender.com/healthz                                          ← health check ของ Render
 //
 // ตั้งค่าผ่าน Environment Variables (ดูรายละเอียดใน README หรือส่วน CONFIG ด้านล่าง)
@@ -12,7 +13,7 @@ const http = require('node:http');
 const https = require('node:https');
 const dns = require('node:dns');
 const net = require('node:net');
-const { pipeline } = require('node:stream');
+const { pipeline, PassThrough } = require('node:stream');
 const cheerio = require('cheerio');
 
 // ===== CONFIG (อ่านจาก Environment Variables) =====
@@ -42,6 +43,8 @@ const REWRITE_M3U8 = bool(process.env.REWRITE_M3U8, true);
 const REWRITE_PLAYLIST = bool(process.env.REWRITE_PLAYLIST, true);
 // true = segment HLS วิ่งผ่าน proxy ด้วย (กิน bandwidth ของ Render มาก)
 const PROXY_SEGMENTS = bool(process.env.PROXY_SEGMENTS, true);
+// บังคับเชื่อมต่อด้วย IPv4 เท่านั้น (แก้กรณีโดเมนมี AAAA แต่ผู้ให้บริการโฮสต์ออก IPv6 ไม่ได้ ทำให้ค้างจน timeout)
+const FORCE_IPV4 = bool(process.env.FORCE_IPV4, false);
 // สำหรับทดสอบในเครื่องเท่านั้น: อนุญาต localhost/IP ภายใน (ห้ามเปิดบน Render!)
 const ALLOW_PRIVATE_HOSTS = bool(process.env.ALLOW_PRIVATE_HOSTS, false);
 
@@ -382,13 +385,74 @@ class ProxyError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
+// Shoutcast รุ่นเก่าตอบ "ICY 200 OK" ซึ่ง parser HTTP ของ Node ปฏิเสธ (HPE_INVALID_CONSTANT)
+// → คุย TCP ตรงๆ แล้ว parse หัวตอบกลับเอง จากนั้นส่งต่อ body เป็น stream
+function rawIcyRequest(u, method, headers) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({
+      host: u.hostname.replace(/^\[|\]$/g, ''),
+      port: Number(u.port) || 80,
+      lookup: safeLookup,
+      family: FORCE_IPV4 ? 4 : 0,
+    });
+    sock.setNoDelay(true);
+    let buf = Buffer.alloc(0);
+    let settled = false;
+    const fail = e => { if (settled) return; settled = true; clearTimeout(timer); sock.destroy(); reject(e); };
+    const timer = setTimeout(() => fail(new ProxyError(504, 'Upstream timeout')), FETCH_TIMEOUT_MS);
+
+    sock.once('connect', () => {
+      const lines = [`${method} ${u.pathname}${u.search} HTTP/1.0`, `Host: ${u.host}`];
+      for (const [k, v] of Object.entries(headers)) {
+        if (k === 'host' || k === 'connection') continue;
+        lines.push(`${k}: ${Array.isArray(v) ? v.join(', ') : v}`);
+      }
+      lines.push('Connection: close', '', '');
+      sock.write(lines.join('\r\n'));
+    });
+    sock.on('error', fail);
+    sock.on('close', () => fail(new Error('Upstream closed before sending headers')));
+
+    sock.on('data', function onData(chunk) {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end === -1) { if (buf.length > 16384) fail(new Error('Upstream header too large')); return; }
+      sock.off('data', onData);
+
+      const head = buf.subarray(0, end).toString('latin1').split('\r\n');
+      const m = /^(?:ICY|HTTP\/\d(?:\.\d)?)\s+(\d{3})/i.exec(head[0]);
+      if (!m) return fail(new Error('Unrecognized upstream response: ' + head[0].slice(0, 60)));
+
+      settled = true;
+      clearTimeout(timer);
+      const hdrs = {};
+      for (const line of head.slice(1)) {
+        const i = line.indexOf(':');
+        if (i < 1) continue;
+        const k = line.slice(0, i).trim().toLowerCase();
+        const v = line.slice(i + 1).trim();
+        hdrs[k] = hdrs[k] ? hdrs[k] + ', ' + v : v;
+      }
+      const body = new PassThrough();
+      body.statusCode = Number(m[1]);
+      body.headers = hdrs;
+      body.on('close', () => sock.destroy());
+      sock.on('error', e => body.destroy(e));
+      const rest = buf.subarray(end + 4);
+      if (rest.length) body.write(rest);
+      sock.pipe(body);
+      resolve({ res: body, url: u.toString() });
+    });
+  });
+}
+
 function upstreamRequest(urlStr, { method, headers, bodyStream }, redirects = 0) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const lib = u.protocol === 'https:' ? https : http;
     let timer;
 
-    const req = lib.request(u, { method, headers, lookup: safeLookup, agent: false }, res => {
+    const req = lib.request(u, { method, headers, lookup: safeLookup, agent: false, family: FORCE_IPV4 ? 4 : 0 }, res => {
       clearTimeout(timer);
 
       // ตาม redirect เอง (เฉพาะ GET/HEAD) เพื่อตรวจปลายทางใหม่ทุกครั้ง
@@ -409,7 +473,14 @@ function upstreamRequest(urlStr, { method, headers, bodyStream }, redirects = 0)
 
     // timeout เฉพาะช่วงรอ header แรก
     timer = setTimeout(() => req.destroy(new ProxyError(504, 'Upstream timeout')), FETCH_TIMEOUT_MS);
-    req.on('error', e => { clearTimeout(timer); reject(e); });
+    req.on('error', e => {
+      clearTimeout(timer);
+      // ต้นทางตอบ "ICY 200 OK" → ใช้ทางสำรอง (TCP ตรง)
+      if (!bodyStream && u.protocol === 'http:' && /HPE_INVALID_CONSTANT|Expected HTTP\//.test((e.code || '') + ' ' + e.message)) {
+        return rawIcyRequest(u, method, headers).then(resolve, reject);
+      }
+      reject(e);
+    });
 
     if (bodyStream) bodyStream.pipe(req);
     else req.end();
@@ -490,6 +561,92 @@ async function handleMeta(req, res, target) {
   return sendJson(req, res, info);
 }
 
+// ---------- /check : วินิจฉัยการเชื่อมต่อไปยังต้นทาง ----------
+// ใช้ดูว่าติดที่ DNS, TCP (ถูกบล็อก/ค้าง) หรือ HTTP (รูปแบบคำตอบแปลก เช่น "ICY 200 OK")
+function tcpProbe(address, port, family, timeoutMs, probe) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    let connectMs = null;
+    let data = Buffer.alloc(0);
+    let settled = false;
+    const sock = net.connect({ host: address, port, family });
+    const done = r => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve({ address, family: 'IPv' + family, connectMs, ...r });
+    };
+    const timer = setTimeout(() => done({
+      ok: false,
+      error: connectMs === null ? 'TCP connect timeout (ไม่มีคำตอบเลย)' : 'เชื่อมต่อได้แต่ไม่มีข้อมูลตอบกลับ',
+      waitedMs: Date.now() - t0,
+    }), timeoutMs);
+
+    sock.once('connect', () => {
+      connectMs = Date.now() - t0;
+      if (!probe) return done({ ok: true });
+      sock.write(probe);
+    });
+    sock.on('data', d => {
+      data = Buffer.concat([data, d]);
+      if (data.length >= 1024 || data.includes('\r\n\r\n')) {
+        done({ ok: true, firstBytes: data.toString('latin1').slice(0, 1024) });
+      }
+    });
+    sock.on('error', e => done({ ok: false, error: e.code || e.message, waitedMs: Date.now() - t0 }));
+    sock.on('close', () => done({
+      ok: connectMs !== null && data.length > 0,
+      error: data.length ? undefined : 'ต้นทางปิดการเชื่อมต่อทันที',
+      firstBytes: data.length ? data.toString('latin1').slice(0, 1024) : undefined,
+    }));
+  });
+}
+
+async function handleCheck(req, res, target) {
+  const host = target.hostname.replace(/^\[|\]$/g, '');
+  const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+  const out = { target: target.toString(), host, port, node: process.version, forceIpv4: FORCE_IPV4, dns: {}, tests: [] };
+
+  let v4 = [], v6 = [];
+  if (net.isIP(host) === 4) v4 = [host];
+  else if (net.isIP(host) === 6) v6 = [host];
+  else {
+    try { v4 = await dns.promises.resolve4(host); } catch (e) { out.dns.ipv4Error = e.code || e.message; }
+    try { v6 = await dns.promises.resolve6(host); } catch (e) { out.dns.ipv6Error = e.code || e.message; }
+  }
+  out.dns.ipv4 = v4;
+  out.dns.ipv6 = v6;
+
+  const addrs = [...v4.map(a => ({ a, f: 4 })), ...v6.map(a => ({ a, f: 6 }))].slice(0, 6);
+  const probe = target.protocol === 'http:'
+    ? `GET ${target.pathname}${target.search} HTTP/1.0\r\nHost: ${target.host}\r\nUser-Agent: ${DEFAULT_USER_AGENT}\r\nAccept: */*\r\nIcy-MetaData: 1\r\nReferer: ${target.origin}/\r\nConnection: close\r\n\r\n`
+    : null; // https: ทดสอบแค่ TCP
+
+  out.tests = await Promise.all(addrs.map(({ a, f }) =>
+    !ALLOW_PRIVATE_HOSTS && isPrivateIp(a)
+      ? { address: a, family: 'IPv' + f, ok: false, error: 'private address (blocked)' }
+      : tcpProbe(a, port, f, 8000, probe)
+  ));
+
+  if (!addrs.length) out.summary = 'DNS ไม่พบ IP ของโดเมนนี้';
+  else if (out.tests.every(t => !t.ok && /timeout/.test(t.error || ''))) {
+    out.summary = 'TCP ไม่ตอบเลยทุก IP → เซิร์ฟเวอร์น่าจะบล็อก IP ของโฮสต์นี้ (หรือสตรีมปิดอยู่)';
+  } else if (out.tests.some(t => t.ok)) {
+    const okTest = out.tests.find(t => t.ok);
+    const first = (okTest.firstBytes || '').split(/\r?\n/)[0];
+    out.summary = 'เชื่อมต่อได้ ' + (first ? '— บรรทัดแรกที่ต้นทางตอบ: ' + first : '');
+    if (out.tests.some(t => !t.ok && t.family === 'IPv6') && !FORCE_IPV4) {
+      out.summary += ' | หมายเหตุ: IPv6 ต่อไม่ได้ ถ้า proxy ค้าง ให้ตั้ง FORCE_IPV4=true';
+    }
+  } else {
+    out.summary = 'เชื่อมต่อไม่สำเร็จ ดูรายละเอียดในแต่ละ test';
+  }
+
+  res.writeHead(200, { ...cors(req), 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(out, null, 2));
+}
+
 // ---------- ตัวหลัก ----------
 async function handle(req, res) {
   const reqUrl = new URL(req.url, 'http://localhost');
@@ -514,6 +671,13 @@ async function handle(req, res) {
     const v = validateTarget(req, reqUrl.searchParams.get('url'));
     if (!v.target) return sendError(req, res, v.status, v.message);
     return handleMeta(req, res, v.target);
+  }
+
+  // --- endpoint /check?url=... (วินิจฉัยการเชื่อมต่อ) ---
+  if (reqUrl.pathname === '/check') {
+    const v = validateTarget(req, reqUrl.searchParams.get('url'));
+    if (!v.target) return sendError(req, res, v.status, v.message);
+    return handleCheck(req, res, v.target);
   }
 
   // --- proxy ปกติ ---
